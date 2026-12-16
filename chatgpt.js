@@ -1,4 +1,7 @@
-const COMPOSER_SELECTOR = ":is(textarea, [contenteditable='true']):is(#prompt-textarea, #mobile-composer-prompt)";
+const COMPOSER_SELECTOR = [
+  ":is(textarea, [contenteditable='true']):is(#prompt-textarea, #mobile-composer-prompt)",
+  "[data-composer-input] [data-composer-markdown][contenteditable='true'][role='textbox']",
+].join(", ");
 const RETRY_INTERVAL = 250;
 const RETRY_WINDOW = 60_000;
 const STABLE_WINDOW = 1_000;
