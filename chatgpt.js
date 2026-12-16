@@ -2,70 +2,17 @@ const COMPOSER_SELECTOR = [
   ":is(textarea, [contenteditable='true']):is(#prompt-textarea, #mobile-composer-prompt)",
   "[data-composer-input] [data-composer-markdown][contenteditable='true'][role='textbox']",
 ].join(", ");
-const RETRY_INTERVAL = 250;
-const RETRY_WINDOW = 60_000;
-const STABLE_WINDOW = 1_000;
+const PREVIEW_LIMIT = 100;
 
-fillDraft().catch((error) => console.error("无法填入 ChatGPT 草稿", error));
-
-async function fillDraft() {
+async function loadDraft() {
   const response = await chrome.runtime.sendMessage({ type: "get-draft" });
-  const draft = response?.result;
-  if (typeof draft !== "string") return;
-
-  const expected = draft.replace(/\r\n?/g, "\n");
-  const deadline = performance.now() + RETRY_WINDOW;
-  const listener = new AbortController();
-  let userEdited = false;
-  let userEditedDraft = false;
-  let writing = false;
-  let confirmedEditor;
-  let confirmedSince = 0;
-
-  document.addEventListener("beforeinput", (event) => {
-    if (writing || !event.isTrusted || location.pathname !== "/") return;
-    const editor = event.target.closest?.(COMPOSER_SELECTOR);
-    if (!editor) return;
-    userEdited = true;
-    userEditedDraft = matchesDraft(editor, expected);
-  }, { capture: true, signal: listener.signal });
-
-  try {
-    while (!userEdited && performance.now() < deadline) {
-      const editor = location.pathname === "/" ? findComposer() : null;
-      if (editor && matchesDraft(editor, expected)) {
-        if (editor !== confirmedEditor) {
-          confirmedEditor = editor;
-          confirmedSince = performance.now();
-        } else if (performance.now() - confirmedSince >= STABLE_WINDOW) {
-          await chrome.runtime.sendMessage({ type: "draft-filled" });
-          return;
-        }
-      } else {
-        confirmedEditor = null;
-        if (editor && !hasContent(editor) && canFocus(editor)) {
-          writing = true;
-          try {
-            insertDraft(editor, expected);
-          } finally {
-            writing = false;
-          }
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, RETRY_INTERVAL));
-    }
-  } finally {
-    listener.abort();
-  }
-
-  if (userEditedDraft) {
-    await chrome.runtime.sendMessage({ type: "draft-filled" });
-  } else if (location.pathname === "/") {
-    showDraft(draft);
-  }
+  if (typeof response?.result === "string") showDraftPreview(response.result);
 }
 
+loadDraft().catch((error) => console.error("无法加载问问 GPT 草稿", error));
+
 function findComposer() {
+  if (location.pathname !== "/") return null;
   return Array.from(document.querySelectorAll(COMPOSER_SELECTOR)).find((editor) =>
     editor.getClientRects().length && getComputedStyle(editor).visibility === "visible" &&
     !editor.matches(":disabled, [readonly]") &&
@@ -73,47 +20,9 @@ function findComposer() {
   );
 }
 
-function canFocus(editor) {
-  const active = document.activeElement;
-  return editor.contains(active) || !active?.matches("input, textarea, select, [contenteditable='true']");
-}
-
-function hasContent(editor) {
-  return Boolean(editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent);
-}
-
-function matchesDraft(editor, expected) {
-  if (editor instanceof HTMLTextAreaElement) return editor.value === expected;
-  return readEditorText(editor).replaceAll("\u00a0", " ") === expected.replaceAll("\u00a0", " ");
-}
-
-function insertDraft(editor, expected) {
-  const isTextarea = editor instanceof HTMLTextAreaElement;
-  editor.focus({ preventScroll: true });
-  if (document.activeElement !== editor || hasContent(editor)) return;
-
-  if (isTextarea) {
-    editor.select();
-  } else {
-    // Confine the selection to the editor, including an empty paragraph.
-    const range = document.createRange();
-    range.selectNodeContents(editor);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-  // Let Chromium perform a real edit and notify the site's editor.
-  document.execCommand("insertText", false, expected);
-  if (isTextarea && editor.isConnected && !editor.value) {
-    editor.value = expected;
-    editor.setSelectionRange(expected.length, expected.length);
-    editor.dispatchEvent(new InputEvent("input", { bubbles: true, data: expected, inputType: "insertText" }));
-  }
-}
-
 function readEditorText(editor) {
-  // Chromium may use one paragraph per line. innerText can add extra
-  // newlines at paragraph boundaries, depending on the site's CSS.
+  if (editor instanceof HTMLTextAreaElement) return editor.value;
+  // Chromium can render each paragraph boundary as more than one visual newline.
   const blocks = Array.from(editor.children);
   if (
     blocks.length && blocks.length === editor.childNodes.length &&
@@ -124,53 +33,156 @@ function readEditorText(editor) {
   return editor.innerText;
 }
 
-function showDraft(draft) {
+function containsDraft(editor, draft) {
+  const normalize = (text) => editor instanceof HTMLTextAreaElement
+    ? text
+    : text.replaceAll("\u00a0", " ");
+  const value = normalize(readEditorText(editor));
+  const expected = normalize(draft);
+  return value === expected || value.endsWith("\n\n" + expected);
+}
+
+function insertDraft(editor, draft) {
+  editor.focus({ preventScroll: true });
+  if (!editor.isConnected || document.activeElement !== editor) return;
+  if (containsDraft(editor, draft)) return;
+
+  const isTextarea = editor instanceof HTMLTextAreaElement;
+  const original = isTextarea ? editor.value : readEditorText(editor);
+  const text = original ? "\n\n" + draft : draft;
+  if (isTextarea) {
+    editor.setSelectionRange(original.length, original.length);
+  } else {
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  document.execCommand("insertText", false, text);
+  if (isTextarea && editor.isConnected && editor.value === original) {
+    editor.value = original + text;
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+  }
+}
+
+function previewText(draft) {
+  const compact = draft.trim().replace(/\s+/g, " ");
+  const segments = new Intl.Segmenter().segment(compact);
+  let preview = "";
+  let length = 0;
+  for (const { segment } of segments) {
+    if (length === PREVIEW_LIMIT) return preview + "…";
+    preview += segment;
+    length += 1;
+  }
+  return preview;
+}
+
+function showDraftPreview(draft) {
   const container = document.createElement("div");
   const shadow = container.attachShadow({ mode: "closed" });
-  const style = document.createElement("style");
-  style.textContent = `
-    :host { all: initial; position: fixed; right: 20px; bottom: 20px; z-index: 2147483647; }
-    section { box-sizing: border-box; width: min(360px, calc(100vw - 40px));
-      padding: 16px; border: 1px solid #cbd5e1; border-radius: 12px;
-      background: #fff; color: #172033; box-shadow: 0 8px 32px #0003; font: 14px system-ui; }
-    p { margin: 0 0 10px; }
-    textarea { box-sizing: border-box; width: 100%; min-height: 96px; margin-bottom: 10px; }
-    button { padding: 5px 10px; margin-right: 8px; cursor: pointer; }
-    span { display: block; margin-top: 8px; }
-    span:empty { display: none; }
-  `;
+  const styles = new CSSStyleSheet();
+  styles.replaceSync(`
+    :host { all: initial; position: fixed; z-index: 2147483647; width: min(420px, calc(100% - 24px)); }
+    :host([hidden]) { display: none; }
+    section { box-sizing: border-box; padding: 10px 12px; border: 1px solid #d6d9df;
+      border-radius: 12px; background: #fff; color: #20242a; box-shadow: 0 4px 18px #0002;
+      font: 13px/1.4 system-ui, sans-serif; }
+    p { margin: 0; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .preview { flex: 1; min-width: 0; overflow: hidden; overflow-wrap: anywhere;
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    button { flex: none; border: 0; border-radius: 7px; cursor: pointer; font: inherit; }
+    .insert { padding: 6px 10px; background: #20242a; color: #fff; }
+    .insert:disabled { opacity: .55; cursor: default; }
+    .close { background: transparent; color: inherit; font-size: 18px; padding: 0 5px; }
+    .status { margin-top: 5px; }
+    .status:empty { display: none; }
+    @media (prefers-color-scheme: dark) {
+      section { background: #25272b; border-color: #50535a; color: #f1f3f5; }
+      .insert { background: #f1f3f5; color: #20242a; }
+    }
+  `);
+  shadow.adoptedStyleSheets = [styles];
 
   const panel = document.createElement("section");
-  panel.setAttribute("aria-label", "问问 GPT 草稿");
-  const heading = document.createElement("p");
-  heading.textContent = "自动填入未完成，可复制文字后手动粘贴。";
-  const field = document.createElement("textarea");
-  field.setAttribute("aria-label", "选中的文字");
-  field.readOnly = true;
-  field.value = draft;
-  const copy = document.createElement("button");
-  copy.textContent = "复制文字";
+  panel.setAttribute("aria-label", "问问 GPT 草稿预览");
+  const row = document.createElement("div");
+  row.className = "row";
+  const preview = document.createElement("p");
+  preview.className = "preview";
+  preview.textContent = previewText(draft);
+  const fill = document.createElement("button");
+  fill.type = "button";
+  fill.className = "insert";
+  fill.textContent = "填入输入框";
   const close = document.createElement("button");
-  close.textContent = "关闭";
-  const status = document.createElement("span");
+  close.type = "button";
+  close.className = "close";
+  close.setAttribute("aria-label", "关闭草稿预览");
+  close.textContent = "×";
+  const status = document.createElement("p");
+  status.className = "status";
   status.setAttribute("role", "status");
 
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(draft);
-      status.textContent = "已复制";
-    } catch {
-      field.focus();
-      field.select();
-      status.textContent = "按 Ctrl+C 或 ⌘C 复制";
-    }
-  });
-  close.addEventListener("click", () => {
+  const expected = draft.replace(/\r\n?/g, "\n");
+  const refresh = () => {
+    const editor = findComposer();
+    container.hidden = !editor;
+    if (!editor) return;
+
+    const rect = (editor.closest("[data-composer-body]") || editor).getBoundingClientRect();
+    const width = container.offsetWidth;
+    const height = container.offsetHeight;
+    const below = rect.bottom + 8;
+    const above = rect.top - height - 8;
+    const top = below + height <= innerHeight - 8 ? below : above;
+    container.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + "px";
+    container.style.left = Math.max(12, Math.min(
+      rect.left + (rect.width - width) / 2,
+      innerWidth - width - 12,
+    )) + "px";
+  };
+
+  const dismiss = () => {
+    clearInterval(reposition);
     container.remove();
     chrome.runtime.sendMessage({ type: "draft-filled" }).catch(console.error);
+  };
+
+  close.addEventListener("click", dismiss);
+  fill.addEventListener("click", async () => {
+    const editor = findComposer();
+    if (!editor) return;
+    fill.disabled = true;
+    status.textContent = "";
+
+    try {
+      insertDraft(editor, expected);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (!container.isConnected) return;
+      const current = findComposer();
+      if (current && containsDraft(current, expected)) {
+        dismiss();
+        return;
+      }
+      status.textContent = "填入未生效，可以再试一次。";
+    } catch (error) {
+      console.error("无法填入问问 GPT 草稿", error);
+      status.textContent = "填入未生效，可以再试一次。";
+    } finally {
+      fill.disabled = false;
+      if (container.isConnected) refresh();
+    }
   });
 
-  panel.append(heading, field, copy, close, status);
-  shadow.append(style, panel);
+  row.append(preview, fill, close);
+  panel.append(row, status);
+  shadow.append(panel);
   document.body.append(container);
+  const reposition = setInterval(refresh, 250);
+  refresh();
 }
