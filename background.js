@@ -47,7 +47,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     sender.tab?.id == null || !sender.url
   ) return;
   const url = new URL(sender.url);
-  if (url.origin !== new URL(CHATGPT_URL).origin || url.pathname !== "/") return;
+  if (url.origin !== new URL(CHATGPT_URL).origin) return;
   if (message?.type !== "get-draft" && message?.type !== "draft-filled") return;
 
   const key = String(sender.tab.id);

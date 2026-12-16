@@ -1,43 +1,93 @@
-if (location.pathname === "/") {
-  fillDraft().catch((error) => console.error("无法填入 ChatGPT 草稿", error));
-}
+const COMPOSER_SELECTOR = ":is(textarea, [contenteditable='true']):is(#prompt-textarea, #mobile-composer-prompt)";
+const RETRY_INTERVAL = 250;
+const RETRY_WINDOW = 60_000;
+const STABLE_WINDOW = 1_000;
+
+fillDraft().catch((error) => console.error("无法填入 ChatGPT 草稿", error));
 
 async function fillDraft() {
   const response = await chrome.runtime.sendMessage({ type: "get-draft" });
   const draft = response?.result;
   if (typeof draft !== "string") return;
 
-  const deadline = performance.now() + 15_000;
-  while (location.pathname === "/" && performance.now() < deadline) {
-    const editor = document.querySelector(
-      '#prompt-textarea[contenteditable="true"], textarea#prompt-textarea',
-    );
-    if (editor?.getClientRects().length && !editor.disabled && !editor.readOnly) {
-      if (insertDraft(editor, draft)) {
-        await chrome.runtime.sendMessage({ type: "draft-filled" });
-        return;
+  const expected = draft.replace(/\r\n?/g, "\n");
+  const deadline = performance.now() + RETRY_WINDOW;
+  const listener = new AbortController();
+  let userEdited = false;
+  let userEditedDraft = false;
+  let writing = false;
+  let confirmedEditor;
+  let confirmedSince = 0;
+
+  document.addEventListener("beforeinput", (event) => {
+    if (writing || !event.isTrusted || location.pathname !== "/") return;
+    const editor = event.target.closest?.(COMPOSER_SELECTOR);
+    if (!editor) return;
+    userEdited = true;
+    userEditedDraft = matchesDraft(editor, expected);
+  }, { capture: true, signal: listener.signal });
+
+  try {
+    while (!userEdited && performance.now() < deadline) {
+      const editor = location.pathname === "/" ? findComposer() : null;
+      if (editor && matchesDraft(editor, expected)) {
+        if (editor !== confirmedEditor) {
+          confirmedEditor = editor;
+          confirmedSince = performance.now();
+        } else if (performance.now() - confirmedSince >= STABLE_WINDOW) {
+          await chrome.runtime.sendMessage({ type: "draft-filled" });
+          return;
+        }
+      } else {
+        confirmedEditor = null;
+        if (editor && !hasContent(editor) && canFocus(editor)) {
+          writing = true;
+          try {
+            insertDraft(editor, expected);
+          } finally {
+            writing = false;
+          }
+        }
       }
-      break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_INTERVAL));
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+  } finally {
+    listener.abort();
   }
 
-  showDraft(draft);
+  if (userEditedDraft) {
+    await chrome.runtime.sendMessage({ type: "draft-filled" });
+  } else if (location.pathname === "/") {
+    showDraft(draft);
+  }
 }
 
-function insertDraft(editor, draft) {
-  const isTextarea = editor instanceof HTMLTextAreaElement;
-  const readText = () => isTextarea ? editor.value : readEditorText(editor);
-  const hasContent = () => Boolean(isTextarea ? editor.value : editor.textContent);
-  const expected = draft.replace(/\r\n?/g, "\n");
-  const matchesDraft = () => isTextarea
-    ? readText() === expected
-    : readText().replaceAll("\u00a0", " ") === expected.replaceAll("\u00a0", " ");
-  if (matchesDraft()) return true;
-  if (hasContent()) return false;
+function findComposer() {
+  return Array.from(document.querySelectorAll(COMPOSER_SELECTOR)).find((editor) =>
+    editor.getClientRects().length && getComputedStyle(editor).visibility === "visible" &&
+    !editor.matches(":disabled, [readonly]") &&
+    !editor.closest("[inert], [aria-hidden='true'], [aria-disabled='true']"),
+  );
+}
 
-  editor.focus();
-  if (document.activeElement !== editor || hasContent()) return false;
+function canFocus(editor) {
+  const active = document.activeElement;
+  return editor.contains(active) || !active?.matches("input, textarea, select, [contenteditable='true']");
+}
+
+function hasContent(editor) {
+  return Boolean(editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent);
+}
+
+function matchesDraft(editor, expected) {
+  if (editor instanceof HTMLTextAreaElement) return editor.value === expected;
+  return readEditorText(editor).replaceAll("\u00a0", " ") === expected.replaceAll("\u00a0", " ");
+}
+
+function insertDraft(editor, expected) {
+  const isTextarea = editor instanceof HTMLTextAreaElement;
+  editor.focus({ preventScroll: true });
+  if (document.activeElement !== editor || hasContent(editor)) return;
 
   if (isTextarea) {
     editor.select();
@@ -51,7 +101,11 @@ function insertDraft(editor, draft) {
   }
   // Let Chromium perform a real edit and notify the site's editor.
   document.execCommand("insertText", false, expected);
-  return matchesDraft();
+  if (isTextarea && editor.isConnected && !editor.value) {
+    editor.value = expected;
+    editor.setSelectionRange(expected.length, expected.length);
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true, data: expected, inputType: "insertText" }));
+  }
 }
 
 function readEditorText(editor) {
